@@ -7,11 +7,11 @@ use windows::Win32::Graphics::Gdi::{
     CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 
-/// Tight bounded LRU cache for rendered 24-bit BGR PDF page DIBSections (8 MB max).
-pub const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
+/// Bounded LRU cache for rendered 24-bit BGR PDF page DIBSections (12 MB max).
+pub const MAX_CACHE_BYTES: usize = 12 * 1024 * 1024;
 
-/// If a full rendered page exceeds this pixel count (~6 MB in 24-bit BGR), use viewport clipping.
-pub const MAX_FULL_PAGE_PIXELS: i64 = 2_000_000;
+/// If a full rendered page exceeds this pixel count (~7.5 MB in 24-bit BGR), use viewport clipping.
+pub const MAX_FULL_PAGE_PIXELS: i64 = 2_500_000;
 
 /// Owned top-down Win32 DIBSection (24-bit BGR for PDF pages, 32-bit BGRx for backbuffer).
 /// Dropping it immediately releases OS virtual memory via `DeleteObject`.
@@ -22,6 +22,10 @@ pub struct DibBitmap {
     pub height: i32,
     pub stride: i32,
 }
+
+// Win32 HBITMAPs created via CreateDIBSection (not selected into any DC) are safe to transfer
+// across threads to the UI thread that owns rendering.
+unsafe impl Send for DibBitmap {}
 
 impl DibBitmap {
     pub fn new_bgrx32(width: i32, height: i32) -> Option<Self> {
@@ -129,6 +133,10 @@ impl PageBitmapCache {
         self.total_bytes = 0;
     }
 
+    pub fn contains(&self, key: &PageCacheKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
     /// Evicts any cached pages outside `[start_page, end_page)` to keep idle RAM minimal.
     pub fn retain_page_range(&mut self, start_page: usize, end_page: usize) {
         let mut new_total = 0usize;
@@ -150,6 +158,26 @@ impl PageBitmapCache {
         } else {
             None
         }
+    }
+
+    /// Returns any full-page cached bitmap for the same `(page, rotation)` as a smooth
+    /// visual placeholder while zooming so pages never flash white.
+    pub fn get_fallback_full_page(&self, page: usize, rotation: i32) -> Option<(HBITMAP, i32, i32)> {
+        let mut best: Option<(&CacheEntry, i32, i32)> = None;
+        for (k, entry) in &self.entries {
+            if k.page == page
+                && k.rotation == rotation
+                && k.clip_x == 0
+                && k.clip_y == 0
+                && k.clip_w == k.full_w
+                && k.clip_h == k.full_h
+            {
+                if best.map_or(true, |(b, _, _)| entry.last_used > b.last_used) {
+                    best = Some((entry, k.clip_w, k.clip_h));
+                }
+            }
+        }
+        best.map(|(e, w, h)| (e.bitmap.hbitmap, w, h))
     }
 
     pub fn insert(&mut self, key: PageCacheKey, bitmap: DibBitmap) -> HBITMAP {

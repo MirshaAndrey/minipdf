@@ -42,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
 };
 
-use crate::pdf_engine::PdfEngine;
+use crate::pdf_engine::{PdfEngine, WM_APP_PAGE_READY};
 use crate::renderer::Renderer;
 use crate::state::{AppStateStore, WindowBounds, ZoomMode};
 use crate::viewer::Viewer;
@@ -196,7 +196,7 @@ impl App {
         if self.viewer.needs_animation_tick() && !self.anim_timer_active {
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_IDLE_TRIM);
-                SetTimer(self.hwnd, TIMER_ANIM, 16, None);
+                SetTimer(self.hwnd, TIMER_ANIM, 8, None);
             }
             self.anim_timer_active = true;
             self.last_tick = Instant::now();
@@ -255,6 +255,8 @@ impl App {
             dpi_scale,
         );
         self.update_title();
+        self.engine.bump_generation();
+        self.renderer.clear_in_flight();
         self.arm_idle_trim_timer();
         self.request_repaint();
     }
@@ -348,23 +350,23 @@ impl App {
                 }
                 0x31 => {
                     self.viewer.set_zoom_mode(ZoomMode::FitWidth);
-                    self.after_view_change();
+                    self.on_scale_or_rotation_changed();
                     return;
                 }
                 0x32 => {
                     self.viewer.set_zoom_mode(ZoomMode::FitPage);
-                    self.after_view_change();
+                    self.on_scale_or_rotation_changed();
                     return;
                 }
                 0x30 => {
                     self.viewer.set_zoom_mode(ZoomMode::Custom);
-                    self.after_view_change();
+                    self.on_scale_or_rotation_changed();
                     return;
                 }
                 x if x == VK_OEM_PLUS.0 || x == VK_ADD.0 => {
                     self.viewer
                         .zoom_at(1.15, self.viewer.viewport_w * 0.5, self.viewer.viewport_h * 0.4);
-                    self.after_view_change();
+                    self.on_scale_or_rotation_changed();
                     return;
                 }
                 x if x == VK_OEM_MINUS.0 || x == VK_SUBTRACT.0 => {
@@ -373,7 +375,7 @@ impl App {
                         self.viewer.viewport_w * 0.5,
                         self.viewer.viewport_h * 0.4,
                     );
-                    self.after_view_change();
+                    self.on_scale_or_rotation_changed();
                     return;
                 }
                 _ => {}
@@ -449,20 +451,20 @@ impl App {
             }
             0x31 => {
                 self.viewer.set_zoom_mode(ZoomMode::FitWidth);
-                self.after_view_change();
+                self.on_scale_or_rotation_changed();
             }
             0x32 => {
                 self.viewer.set_zoom_mode(ZoomMode::FitPage);
-                self.after_view_change();
+                self.on_scale_or_rotation_changed();
             }
             0x30 => {
                 self.viewer.set_zoom_mode(ZoomMode::Custom);
-                self.after_view_change();
+                self.on_scale_or_rotation_changed();
             }
             x if x == VK_OEM_PLUS.0 || x == VK_ADD.0 => {
                 self.viewer
                     .zoom_at(1.15, self.viewer.viewport_w * 0.5, self.viewer.viewport_h * 0.4);
-                self.after_view_change();
+                self.on_scale_or_rotation_changed();
             }
             x if x == VK_OEM_MINUS.0 || x == VK_SUBTRACT.0 => {
                 self.viewer.zoom_at(
@@ -470,14 +472,28 @@ impl App {
                     self.viewer.viewport_w * 0.5,
                     self.viewer.viewport_h * 0.4,
                 );
-                self.after_view_change();
+                self.on_scale_or_rotation_changed();
             }
             0x52 => {
                 self.viewer.rotate_by(if shift { -1 } else { 1 });
-                self.after_view_change();
+                self.on_scale_or_rotation_changed();
             }
             _ => {}
         }
+    }
+
+    fn on_page_ready(&mut self) {
+        let items = self.engine.drain_completed();
+        let active_id = self.viewer.doc.as_ref().map(|d| d.doc_id);
+        if self.renderer.accept_completed(active_id, items) {
+            self.request_repaint();
+        }
+    }
+
+    fn on_scale_or_rotation_changed(&mut self) {
+        self.engine.bump_generation();
+        self.renderer.clear_in_flight();
+        self.after_view_change();
     }
 
     fn after_view_change(&mut self) {
@@ -493,6 +509,9 @@ impl App {
         }
         let ctrl = is_key_down(VK_CONTROL.0);
         let shift = is_key_down(VK_SHIFT.0);
+        // Windows 11 precision touchpads send high-frequency fractional deltas (< 0.85):
+        // apply them 1:1 immediately to avoid double-smoothing lag.
+        let is_precision_touchpad = delta.abs() < 0.85;
 
         if ctrl && !horizontal {
             let mut pt = POINT {
@@ -506,13 +525,20 @@ impl App {
             let sy = pt.y as f32 / self.viewer.dpi_scale;
             let factor = 1.14f32.powf(delta);
             self.viewer.zoom_at(factor, sx, sy);
-            self.after_view_change();
+            self.on_scale_or_rotation_changed();
         } else if horizontal || shift {
-            let dx = if horizontal { delta * 110.0 } else { -delta * 110.0 };
-            self.viewer.scroll_by_smooth(dx, 0.0);
+            let dx = if horizontal { delta * 120.0 } else { -delta * 120.0 };
+            if is_precision_touchpad {
+                self.viewer.pan_by_immediate(dx, 0.0);
+            } else {
+                self.viewer.scroll_by_smooth(dx, 0.0);
+            }
+            self.after_view_change();
+        } else if is_precision_touchpad {
+            self.viewer.pan_by_immediate(0.0, -delta * 110.0);
             self.after_view_change();
         } else {
-            self.viewer.scroll_by_smooth(0.0, -delta * 115.0);
+            self.viewer.scroll_by_smooth(0.0, -delta * 135.0);
             self.after_view_change();
         }
     }
@@ -810,6 +836,10 @@ unsafe extern "system" fn wnd_proc(
             app.on_timer(wparam.0);
             LRESULT(0)
         }
+        WM_APP_PAGE_READY => {
+            app.on_page_ready();
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
             app.on_key_down(wparam.0 as u16);
             LRESULT(0)
@@ -920,6 +950,7 @@ fn main() {
         };
 
         apply_win11_theme(hwnd);
+        engine.set_notify_hwnd(hwnd);
 
         let mut app = Box::new(App::new(hwnd, engine, store));
 

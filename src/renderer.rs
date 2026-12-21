@@ -1,14 +1,19 @@
+use std::collections::HashSet;
+
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, DrawTextW, SelectObject,
-    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-    FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SRCCOPY,
-    TRANSPARENT,
+    SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, COLORONCOLOR, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HDC,
+    HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SRCCOPY, TRANSPARENT,
 };
 
-use crate::cache::{DibBitmap, PageBitmapCache, PageCacheKey, MAX_CACHE_BYTES, MAX_FULL_PAGE_PIXELS};
+use crate::cache::{
+    DibBitmap, PageBitmapCache, PageCacheKey, MAX_CACHE_BYTES, MAX_FULL_PAGE_PIXELS,
+};
+use crate::pdf_engine::{PdfDocument, RenderedPage};
 use crate::viewer::{PageLayout, Viewer};
 
 pub struct Renderer {
@@ -25,12 +30,16 @@ pub struct Renderer {
     help_font: HFONT,
 
     pub cache: PageBitmapCache,
+    in_flight: HashSet<PageCacheKey>,
 }
 
 impl Renderer {
     pub fn new(dpi: u32) -> Self {
         let back_dc = unsafe { CreateCompatibleDC(None) };
         let src_dc = unsafe { CreateCompatibleDC(None) };
+        unsafe {
+            SetStretchBltMode(back_dc, COLORONCOLOR);
+        }
 
         let mut r = Self {
             back_dc,
@@ -44,6 +53,7 @@ impl Renderer {
             hud_font: HFONT::default(),
             help_font: HFONT::default(),
             cache: PageBitmapCache::new(MAX_CACHE_BYTES),
+            in_flight: HashSet::new(),
         };
         r.ensure_fonts(dpi.max(96));
         r
@@ -51,23 +61,48 @@ impl Renderer {
 
     pub fn invalidate_cache(&mut self) {
         self.cache.clear();
+        self.in_flight.clear();
     }
 
-    /// Releases backbuffer and off-screen page bitmaps during idle to keep RAM at the floor.
+    pub fn clear_in_flight(&mut self) {
+        self.in_flight.clear();
+    }
+
+    /// Accepts completed background renders from the worker thread.
+    /// Returns true if at least one bitmap was added for the active document.
+    pub fn accept_completed(&mut self, active_doc_id: Option<u64>, items: Vec<RenderedPage>) -> bool {
+        let mut any_new = false;
+        for item in items {
+            self.in_flight.remove(&item.key);
+            if Some(item.doc_id) == active_doc_id {
+                if let Some(bmp) = item.bitmap {
+                    self.cache.insert(item.key, bmp);
+                    any_new = true;
+                }
+            }
+        }
+        any_new
+    }
+
+    /// Releases backbuffer and distant off-screen pages during idle while keeping ±1 adjacent
+    /// pages warm so scrolling to the next page is always instant.
     pub fn trim_idle(&mut self, vis_start: usize, vis_end: usize) {
         self.release_backbuffer();
-        self.cache.retain_page_range(vis_start, vis_end);
+        self.cache
+            .retain_page_range(vis_start.saturating_sub(1), vis_end.saturating_add(1));
     }
 
     /// Releases backbuffer and page cache when minimized to cut RAM to absolute minimum.
     pub fn on_minimize(&mut self) {
         self.release_backbuffer();
         self.cache.clear();
+        self.in_flight.clear();
     }
 
     pub fn release_all(&mut self) {
         self.release_backbuffer();
         self.cache.clear();
+        self.in_flight.clear();
         self.destroy_fonts();
     }
 
@@ -98,6 +133,7 @@ impl Renderer {
         };
         unsafe {
             self.back_old_obj = SelectObject(self.back_dc, bmp.hbitmap);
+            SetStretchBltMode(self.back_dc, COLORONCOLOR);
         }
         self.back_bmp = Some(bmp);
         true
@@ -144,7 +180,7 @@ impl Renderer {
         let dpi = (viewer.dpi_scale * 96.0).round() as u32;
         self.ensure_fonts(dpi.max(96));
 
-        // 1. Clear dark Windows 11 neutral canvas (#1A1B1E) directly in DIB memory (instant).
+        // 1. Clear dark Windows 11 neutral canvas (#1A1B1E)
         if let Some(ref mut bb) = self.back_bmp {
             clear_bg(bb, 0x1A, 0x1B, 0x1E);
         }
@@ -154,6 +190,14 @@ impl Renderer {
             for page_idx in start..end {
                 let layout = viewer.pages[page_idx];
                 self.draw_page(viewer, doc, layout);
+            }
+
+            // Background prefetch of ±1 adjacent page so scrolling across page breaks never stalls.
+            if end < viewer.pages.len() {
+                self.prefetch_page(viewer, doc, viewer.pages[end]);
+            }
+            if start > 0 {
+                self.prefetch_page(viewer, doc, viewer.pages[start - 1]);
             }
 
             // Minimalist overlay scrollbar
@@ -207,24 +251,43 @@ impl Renderer {
         }
     }
 
-    fn draw_page(
-        &mut self,
-        viewer: &Viewer,
-        doc: &crate::pdf_engine::PdfDocument,
-        layout: PageLayout,
-    ) {
+    fn prefetch_page(&mut self, viewer: &Viewer, doc: &PdfDocument, layout: PageLayout) {
+        let s = viewer.dpi_scale;
+        let full_w = (layout.width * s).round().max(1.0) as i32;
+        let full_h = (layout.height * s).round().max(1.0) as i32;
+        if (full_w as i64) * (full_h as i64) > MAX_FULL_PAGE_PIXELS {
+            return;
+        }
+        let key = PageCacheKey {
+            page: layout.index,
+            full_w,
+            full_h,
+            clip_x: 0,
+            clip_y: 0,
+            clip_w: full_w,
+            clip_h: full_h,
+            rotation: viewer.rotation & 3,
+        };
+        if !self.cache.contains(&key) && self.in_flight.insert(key) {
+            doc.request_render(key, false);
+        }
+    }
+
+    fn draw_page(&mut self, viewer: &Viewer, doc: &PdfDocument, layout: PageLayout) {
         let s = viewer.dpi_scale;
         let sx = ((layout.x - viewer.scroll_x) * s).round() as i32;
         let sy = ((layout.y - viewer.scroll_y) * s).round() as i32;
         let full_w = (layout.width * s).round().max(1.0) as i32;
         let full_h = (layout.height * s).round().max(1.0) as i32;
 
-        // Soft drop shadow + white page base
+        // Fast drop shadow: ONLY draw the 2 thin exposed edge strips (200x faster than blending full page!)
         if let Some(ref mut bb) = self.back_bmp {
-            let off_x = (3.0 * s).round() as i32;
-            let off_y = (5.0 * s).round() as i32;
-            fill_rect_alpha(bb, sx + off_x, sy + off_y, full_w, full_h, (0, 0, 0), 0.34);
-            fill_rect_solid(bb, sx, sy, full_w, full_h, (255, 255, 255));
+            let off_x = (3.0 * s).round().max(2.0) as i32;
+            let off_y = (5.0 * s).round().max(3.0) as i32;
+            // Right edge shadow strip
+            fill_rect_solid(bb, sx + full_w, sy + off_y, off_x, full_h, (14, 15, 17));
+            // Bottom edge shadow strip
+            fill_rect_solid(bb, sx + off_x, sy + full_h, (full_w - off_x).max(0), off_y, (14, 15, 17));
         }
 
         // Decide full page vs bounded viewport slice at deep zoom
@@ -239,7 +302,7 @@ impl Renderer {
                 let vis_r = vw - sx;
                 let vis_b = vh - sy;
 
-                let tile = 128;
+                let tile = 384;
                 let cx = ((vis_l - tile) / tile * tile).clamp(0, full_w);
                 let cy = ((vis_t - tile) / tile * tile).clamp(0, full_h);
                 let cr = (((vis_r + tile * 2 - 1) / tile) * tile).clamp(cx, full_w);
@@ -258,31 +321,14 @@ impl Renderer {
             rotation: viewer.rotation & 3,
         };
 
-        let hbmp: Option<HBITMAP> = if let Some(cached) = self.cache.get_hbitmap(&key) {
-            Some(cached)
-        } else if let Some(dib) = DibBitmap::new_bgr24(clip_w, clip_h) {
-            let ok = doc.render_region_into_bgr24(
-                layout.index,
-                full_w,
-                full_h,
-                clip_x,
-                clip_y,
-                clip_w,
-                clip_h,
-                viewer.rotation,
-                dib.bits,
-                dib.stride,
-            );
-            if ok {
-                Some(self.cache.insert(key, dib))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let is_full_cover = clip_x == 0 && clip_y == 0 && clip_w == full_w && clip_h == full_h;
 
-        if let Some(bmp) = hbmp {
+        if let Some(bmp) = self.cache.get_hbitmap(&key) {
+            if !is_full_cover {
+                if let Some(ref mut bb) = self.back_bmp {
+                    fill_rect_solid(bb, sx, sy, full_w, full_h, (255, 255, 255));
+                }
+            }
             unsafe {
                 let old = SelectObject(self.src_dc, bmp);
                 let _ = BitBlt(
@@ -298,16 +344,48 @@ impl Renderer {
                 );
                 SelectObject(self.src_dc, old);
             }
+        } else {
+            // Non-blocking async render: show fallback scaled page if available (e.g. while zooming),
+            // otherwise crisp white paper while worker finishes in background.
+            if let Some((fb_bmp, fb_w, fb_h)) = self
+                .cache
+                .get_fallback_full_page(layout.index, viewer.rotation & 3)
+            {
+                unsafe {
+                    let old = SelectObject(self.src_dc, fb_bmp);
+                    let _ = StretchBlt(
+                        self.back_dc,
+                        sx,
+                        sy,
+                        full_w,
+                        full_h,
+                        self.src_dc,
+                        0,
+                        0,
+                        fb_w,
+                        fb_h,
+                        SRCCOPY,
+                    );
+                    SelectObject(self.src_dc, old);
+                }
+            } else if let Some(ref mut bb) = self.back_bmp {
+                fill_rect_solid(bb, sx, sy, full_w, full_h, (255, 255, 255));
+            }
+
+            if self.in_flight.insert(key) {
+                doc.request_render(key, true);
+            }
         }
 
-        // Subtle 1px border around page
+        // Subtle 1px border around page (fast solid dark border on 4 edge lines)
         if let Some(ref mut bb) = self.back_bmp {
-            stroke_rect_alpha(bb, sx, sy, full_w, full_h, (0, 0, 0), 0.25);
+            stroke_rect_solid(bb, sx, sy, full_w, full_h, (18, 19, 22));
         }
     }
 
     fn draw_hud_pill(&mut self, vw: i32, vh: i32, s: f32, text: &str, alpha: f32) {
-        let pill_w = ((text.chars().count() as f32 * 7.8 + 30.0).clamp(112.0, 240.0) * s).round() as i32;
+        let pill_w =
+            ((text.chars().count() as f32 * 7.8 + 30.0).clamp(112.0, 240.0) * s).round() as i32;
         let pill_h = (30.0 * s).round() as i32;
         let x = vw - pill_w - (22.0 * s).round() as i32;
         let y = vh - pill_h - (18.0 * s).round() as i32;
@@ -318,7 +396,6 @@ impl Renderer {
             stroke_rounded_rect_alpha(bb, x, y, pill_w, pill_h, rad, (255, 255, 255), 0.14 * alpha);
         }
 
-        // Blend text color toward pill background as HUD fades
         let c = (20.0 + (244.0 - 20.0) * alpha).round() as u8;
         draw_gdi_text(
             self.back_dc,
@@ -336,7 +413,10 @@ impl Renderer {
     }
 
     fn draw_welcome(&mut self, vw: i32, vh: i32, s: f32) {
-        let card_w = (460.0 * s).min((vw as f32) - 40.0 * s).max(260.0 * s).round() as i32;
+        let card_w = (460.0 * s)
+            .min((vw as f32) - 40.0 * s)
+            .max(260.0 * s)
+            .round() as i32;
         let card_h = (200.0 * s).round() as i32;
         let x = (vw - card_w) / 2;
         let y = (vh - card_h) / 2;
@@ -392,7 +472,10 @@ impl Renderer {
     }
 
     fn draw_error_banner(&mut self, vw: i32, s: f32, msg: &str) {
-        let bw = (520.0 * s).min((vw as f32) - 32.0 * s).max(240.0 * s).round() as i32;
+        let bw = (520.0 * s)
+            .min((vw as f32) - 32.0 * s)
+            .max(240.0 * s)
+            .round() as i32;
         let bh = (52.0 * s).round() as i32;
         let x = (vw - bw) / 2;
         let y = (18.0 * s).round() as i32;
@@ -548,16 +631,26 @@ fn fill_rect_solid(bb: &mut DibBitmap, x: i32, y: i32, w: i32, h: i32, color: (u
     }
 }
 
+fn stroke_rect_solid(bb: &mut DibBitmap, x: i32, y: i32, w: i32, h: i32, color: (u8, u8, u8)) {
+    if w <= 1 || h <= 1 {
+        return;
+    }
+    fill_rect_solid(bb, x, y, w, 1, color);
+    fill_rect_solid(bb, x, y + h - 1, w, 1, color);
+    fill_rect_solid(bb, x, y + 1, 1, h - 2, color);
+    fill_rect_solid(bb, x + w - 1, y + 1, 1, h - 2, color);
+}
+
 #[inline]
 fn blend_px(dst: &mut u32, r: u32, g: u32, b: u32, a: u32) {
-    let inv = 255 - a;
+    let inv = 256 - a;
     let d = *dst;
     let db = d & 0xFF;
     let dg = (d >> 8) & 0xFF;
     let dr = (d >> 16) & 0xFF;
-    let ob = (b * a + db * inv) / 255;
-    let og = (g * a + dg * inv) / 255;
-    let or = (r * a + dr * inv) / 255;
+    let ob = (b * a + db * inv) >> 8;
+    let og = (g * a + dg * inv) >> 8;
+    let or = (r * a + dr * inv) >> 8;
     *dst = ob | (og << 8) | (or << 16) | 0xFF000000;
 }
 
@@ -570,7 +663,7 @@ fn fill_rect_alpha(
     color: (u8, u8, u8),
     alpha: f32,
 ) {
-    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let a = (alpha.clamp(0.0, 1.0) * 256.0).round() as u32;
     if a == 0 {
         return;
     }
@@ -592,24 +685,6 @@ fn fill_rect_alpha(
             blend_px(&mut slice[base + col as usize], r, g, b, a);
         }
     }
-}
-
-fn stroke_rect_alpha(
-    bb: &mut DibBitmap,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    color: (u8, u8, u8),
-    alpha: f32,
-) {
-    if w <= 1 || h <= 1 {
-        return;
-    }
-    fill_rect_alpha(bb, x, y, w, 1, color, alpha);
-    fill_rect_alpha(bb, x, y + h - 1, w, 1, color, alpha);
-    fill_rect_alpha(bb, x, y + 1, 1, h - 2, color, alpha);
-    fill_rect_alpha(bb, x + w - 1, y + 1, 1, h - 2, color, alpha);
 }
 
 #[inline]
@@ -655,6 +730,7 @@ fn fill_rounded_rect_alpha(
     }
     let (cr, cg, cb) = (color.0 as u32, color.1 as u32, color.2 as u32);
     let base_a = alpha.clamp(0.0, 1.0);
+    let base_a_int = (base_a * 256.0).round() as u32;
     let rf = r as f32;
     let bw = bb.width as usize;
     let slice = unsafe {
@@ -664,16 +740,22 @@ fn fill_rounded_rect_alpha(
     for row in y0..y1 {
         let base = (row as usize) * bw;
         let in_mid_y = row >= y + r && row < y + h - r;
-        for col in x0..x1 {
-            let cov = if in_mid_y || (col >= x + r && col < x + w - r) {
-                1.0
-            } else {
-                let d = corner_dist(col, row, x, y, w, h, r);
-                (rf + 0.5 - d).clamp(0.0, 1.0)
-            };
-            let a = (base_a * cov * 255.0).round() as u32;
-            if a > 0 {
-                blend_px(&mut slice[base + col as usize], cr, cg, cb, a);
+        if in_mid_y {
+            for col in x0..x1 {
+                blend_px(&mut slice[base + col as usize], cr, cg, cb, base_a_int);
+            }
+        } else {
+            for col in x0..x1 {
+                if col >= x + r && col < x + w - r {
+                    blend_px(&mut slice[base + col as usize], cr, cg, cb, base_a_int);
+                } else {
+                    let d = corner_dist(col, row, x, y, w, h, r);
+                    let cov = (rf + 0.5 - d).clamp(0.0, 1.0);
+                    let a = (base_a * cov * 256.0).round() as u32;
+                    if a > 0 {
+                        blend_px(&mut slice[base + col as usize], cr, cg, cb, a);
+                    }
+                }
             }
         }
     }
@@ -707,17 +789,31 @@ fn stroke_rounded_rect_alpha(
 
     for row in y0..y1 {
         let base = (row as usize) * bw;
+        let is_edge_y = row == y || row == y + h - 1;
+        let in_corner_y = row < y + r || row >= y + h - r;
+        if !in_corner_y {
+            if x >= x0 && x < x1 {
+                let a = (base_a * 256.0).round() as u32;
+                blend_px(&mut slice[base + x as usize], cr, cg, cb, a);
+            }
+            let rx = x + w - 1;
+            if rx >= x0 && rx < x1 {
+                let a = (base_a * 256.0).round() as u32;
+                blend_px(&mut slice[base + rx as usize], cr, cg, cb, a);
+            }
+            continue;
+        }
         for col in x0..x1 {
-            let is_corner = (row < y + r || row >= y + h - r) && (col < x + r || col >= x + w - r);
+            let is_corner = col < x + r || col >= x + w - r;
             let cov = if is_corner {
                 let d = corner_dist(col, row, x, y, w, h, r);
                 (1.0 - (d - (rf - 0.5)).abs()).clamp(0.0, 1.0)
-            } else if row == y || row == y + h - 1 || col == x || col == x + w - 1 {
+            } else if is_edge_y {
                 1.0
             } else {
                 0.0
             };
-            let a = (base_a * cov * 255.0).round() as u32;
+            let a = (base_a * cov * 256.0).round() as u32;
             if a > 0 {
                 blend_px(&mut slice[base + col as usize], cr, cg, cb, a);
             }

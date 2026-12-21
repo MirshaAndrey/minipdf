@@ -127,10 +127,10 @@ impl Viewer {
     pub fn step_animation(&mut self, dt_secs: f32) -> bool {
         let mut changed = false;
         let dt = dt_secs.clamp(0.001, 0.05);
-        let alpha = 1.0 - (-20.0 * dt).exp();
+        let alpha = 1.0 - (-15.0 * dt).exp();
 
         let dy = self.target_scroll_y - self.scroll_y;
-        if dy.abs() > 0.35 {
+        if dy.abs() > 0.25 {
             self.scroll_y += dy * alpha;
             changed = true;
         } else if dy != 0.0 {
@@ -139,7 +139,7 @@ impl Viewer {
         }
 
         let dx = self.target_scroll_x - self.scroll_x;
-        if dx.abs() > 0.35 {
+        if dx.abs() > 0.25 {
             self.scroll_x += dx * alpha;
             changed = true;
         } else if dx != 0.0 {

@@ -1,20 +1,29 @@
+use std::collections::VecDeque;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
-use windows::core::{GUID, Interface, PCWSTR};
+use windows::core::{Interface, GUID, PCWSTR};
 use windows::Data::Pdf::{PdfDocument as WinPdfDocument, PdfPageRenderOptions};
 use windows::Foundation::Rect;
 use windows::Storage::Streams::{
     Buffer, IRandomAccessStream, InMemoryRandomAccessStream, InputStreamOptions,
 };
 use windows::UI::Color;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::WinRT::{
     CreateRandomAccessStreamOnFile, IBufferByteAccess, RoInitialize, RoUninitialize,
     RO_INIT_MULTITHREADED,
 };
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+use crate::cache::{DibBitmap, PageCacheKey};
+
+/// Posted to the main window whenever an async background render completes.
+pub const WM_APP_PAGE_READY: u32 = WM_APP + 1;
 
 /// `CLSID_WICBmpEncoder` == `BitmapEncoder::BmpEncoderId()`
 const BMP_ENCODER_ID: GUID = GUID::from_u128(0x69be8bb4_d66d_47c8_865a_ed1589433782);
@@ -22,56 +31,102 @@ const BMP_ENCODER_ID: GUID = GUID::from_u128(0x69be8bb4_d66d_47c8_865a_ed1589433
 /// Windows.Data.Pdf returns page sizes in DIPs (96 DPI); convert to PDF points (72 DPI).
 const DIP_TO_PT: f32 = 72.0 / 96.0;
 
+pub struct RenderedPage {
+    pub doc_id: u64,
+    pub key: PageCacheKey,
+    pub bitmap: Option<DibBitmap>,
+}
+
 enum WorkerCmd {
     Open {
+        doc_id: u64,
         path: PathBuf,
         reply: Sender<Result<Vec<(f32, f32)>, String>>,
     },
     Render {
-        page_index: usize,
-        full_w: i32,
-        full_h: i32,
-        clip_x: i32,
-        clip_y: i32,
-        clip_w: i32,
-        clip_h: i32,
-        rotation: i32,
-        dst_ptr: usize,
-        dst_stride: i32,
-        reply: Sender<bool>,
+        doc_id: u64,
+        generation: u64,
+        key: PageCacheKey,
+        high_priority: bool,
     },
-    Close,
+    Close {
+        doc_id: u64,
+    },
     Shutdown,
 }
 
-/// Built-in Windows 11 `Windows.Data.Pdf` engine running on a dedicated MTA thread
-/// so WinRT async calls never block/deadlock the STA UI message loop.
+/// Built-in Windows 11 `Windows.Data.Pdf` engine running on a dedicated MTA worker thread.
+/// Page rendering is 100% asynchronous so scrolling on the UI thread never blocks.
 pub struct PdfEngine {
     tx: Sender<WorkerCmd>,
+    completed: Arc<Mutex<Vec<RenderedPage>>>,
+    notify_hwnd: Arc<AtomicIsize>,
+    next_doc_id: AtomicU64,
+    active_doc_id: Arc<AtomicU64>,
+    render_generation: Arc<AtomicU64>,
 }
 
 impl PdfEngine {
     pub fn new() -> Result<Arc<Self>, String> {
         let (tx, rx) = mpsc::channel::<WorkerCmd>();
         let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
+        let completed = Arc::new(Mutex::new(Vec::new()));
+        let notify_hwnd = Arc::new(AtomicIsize::new(0));
+        let active_doc_id = Arc::new(AtomicU64::new(0));
+        let render_generation = Arc::new(AtomicU64::new(1));
+
+        let w_completed = Arc::clone(&completed);
+        let w_hwnd = Arc::clone(&notify_hwnd);
+        let w_active_doc = Arc::clone(&active_doc_id);
+        let w_gen = Arc::clone(&render_generation);
 
         thread::Builder::new()
             .name("winrt-pdf".to_string())
-            .spawn(move || worker_loop(rx, init_tx))
+            .spawn(move || worker_loop(rx, init_tx, w_completed, w_hwnd, w_active_doc, w_gen))
             .map_err(|e| format!("Не удалось запустить поток WinRT PDF: {e}"))?;
 
         init_rx
             .recv()
             .map_err(|_| "Поток WinRT PDF завершился до инициализации.".to_string())??;
 
-        Ok(Arc::new(Self { tx }))
+        Ok(Arc::new(Self {
+            tx,
+            completed,
+            notify_hwnd,
+            next_doc_id: AtomicU64::new(1),
+            active_doc_id,
+            render_generation,
+        }))
+    }
+
+    pub fn set_notify_hwnd(&self, hwnd: HWND) {
+        self.notify_hwnd.store(hwnd.0 as isize, Ordering::Release);
+    }
+
+    /// Bumps render generation so stale queued renders (e.g. from fast zooming) are skipped.
+    pub fn bump_generation(&self) -> u64 {
+        self.render_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.render_generation.load(Ordering::Acquire)
+    }
+
+    pub fn drain_completed(&self) -> Vec<RenderedPage> {
+        let mut guard = self.completed.lock().unwrap();
+        std::mem::take(&mut *guard)
     }
 
     pub fn open_document(self: &Arc<Self>, path: &Path) -> Result<PdfDocument, String> {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let doc_id = self.next_doc_id.fetch_add(1, Ordering::AcqRel);
+        self.active_doc_id.store(doc_id, Ordering::Release);
+        self.bump_generation();
+
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
             .send(WorkerCmd::Open {
+                doc_id,
                 path: canonical.clone(),
                 reply: reply_tx,
             })
@@ -83,6 +138,7 @@ impl PdfEngine {
 
         Ok(PdfDocument {
             engine: Arc::clone(self),
+            doc_id,
             path: canonical,
             page_sizes,
         })
@@ -91,12 +147,14 @@ impl PdfEngine {
 
 impl Drop for PdfEngine {
     fn drop(&mut self) {
+        self.notify_hwnd.store(0, Ordering::Release);
         let _ = self.tx.send(WorkerCmd::Shutdown);
     }
 }
 
 pub struct PdfDocument {
     engine: Arc<PdfEngine>,
+    pub doc_id: u64,
     pub path: PathBuf,
     /// Native (width, height) in PDF points (1/72 inch) for each page.
     pub page_sizes: Vec<(f32, f32)>,
@@ -114,55 +172,34 @@ impl PdfDocument {
             .unwrap_or_else(|| "document.pdf".to_string())
     }
 
-    /// Renders a rectangular region of `page_index` directly into a top-down 24-bit BGR DIBSection.
-    pub fn render_region_into_bgr24(
-        &self,
-        page_index: usize,
-        full_w: i32,
-        full_h: i32,
-        clip_x: i32,
-        clip_y: i32,
-        clip_w: i32,
-        clip_h: i32,
-        rotation: i32,
-        dst_bits: *mut u8,
-        dst_stride: i32,
-    ) -> bool {
-        if page_index >= self.page_sizes.len() || clip_w <= 0 || clip_h <= 0 || dst_bits.is_null() {
-            return false;
-        }
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if self
-            .engine
-            .tx
-            .send(WorkerCmd::Render {
-                page_index,
-                full_w,
-                full_h,
-                clip_x,
-                clip_y,
-                clip_w,
-                clip_h,
-                rotation: rotation & 3,
-                dst_ptr: dst_bits as usize,
-                dst_stride,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            return false;
-        }
-        reply_rx.recv().unwrap_or(false)
+    /// Enqueues a non-blocking background render for `key`.
+    pub fn request_render(&self, key: PageCacheKey, high_priority: bool) {
+        let gen = self.engine.current_generation();
+        let _ = self.engine.tx.send(WorkerCmd::Render {
+            doc_id: self.doc_id,
+            generation: gen,
+            key,
+            high_priority,
+        });
     }
 }
 
 impl Drop for PdfDocument {
     fn drop(&mut self) {
-        let _ = self.engine.tx.send(WorkerCmd::Close);
+        let _ = self.engine.tx.send(WorkerCmd::Close {
+            doc_id: self.doc_id,
+        });
     }
 }
 
-fn worker_loop(rx: Receiver<WorkerCmd>, init_tx: Sender<Result<(), String>>) {
+fn worker_loop(
+    rx: Receiver<WorkerCmd>,
+    init_tx: Sender<Result<(), String>>,
+    completed: Arc<Mutex<Vec<RenderedPage>>>,
+    notify_hwnd: Arc<AtomicIsize>,
+    active_doc_id: Arc<AtomicU64>,
+    render_generation: Arc<AtomicU64>,
+) {
     let ro_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
     if let Err(e) = ro_ok {
         let _ = init_tx.send(Err(format!("Ошибка инициализации WinRT: {e}")));
@@ -170,66 +207,142 @@ fn worker_loop(rx: Receiver<WorkerCmd>, init_tx: Sender<Result<(), String>>) {
     }
     let _ = init_tx.send(Ok(()));
 
-    let mut current_doc: Option<WinPdfDocument> = None;
+    let mut current_doc: Option<(u64, WinPdfDocument)> = None;
+    let mut pending: VecDeque<(u64, u64, PageCacheKey)> = VecDeque::new();
 
-    while let Ok(cmd) = rx.recv() {
-        match cmd {
-            WorkerCmd::Open { path, reply } => {
-                current_doc = None;
-                match open_winrt_pdf(&path) {
-                    Ok((doc, sizes)) => {
-                        current_doc = Some(doc);
-                        let _ = reply.send(Ok(sizes));
-                    }
-                    Err(e) => {
-                        let _ = reply.send(Err(e));
-                    }
-                }
-            }
-            WorkerCmd::Render {
-                page_index,
-                full_w,
-                full_h,
-                clip_x,
-                clip_y,
-                clip_w,
-                clip_h,
-                rotation,
-                dst_ptr,
-                dst_stride,
-                reply,
-            } => {
-                let ok = if let Some(ref doc) = current_doc {
-                    render_winrt_page(
-                        doc,
-                        page_index as u32,
-                        full_w,
-                        full_h,
-                        clip_x,
-                        clip_y,
-                        clip_w,
-                        clip_h,
-                        rotation,
-                        dst_ptr as *mut u8,
-                        dst_stride,
-                    )
-                } else {
-                    false
-                };
-                let _ = reply.send(ok);
-            }
-            WorkerCmd::Close => {
-                current_doc = None;
-            }
-            WorkerCmd::Shutdown => {
-                drop(current_doc);
+    'outer: loop {
+        // If we have no pending render jobs, block waiting for the next command.
+        if pending.is_empty() {
+            let Ok(cmd) = rx.recv() else {
                 break;
+            };
+            if !handle_cmd(cmd, &mut current_doc, &mut pending) {
+                break 'outer;
             }
         }
+
+        // Drain any newly arrived commands so Open/Close/Shutdown or high-priority renders win.
+        while let Ok(cmd) = rx.try_recv() {
+            if !handle_cmd(cmd, &mut current_doc, &mut pending) {
+                break 'outer;
+            }
+        }
+
+        // Pop the next pending render job
+        let Some((doc_id, gen, key)) = pending.pop_front() else {
+            continue;
+        };
+
+        // Skip stale jobs immediately (e.g. user scrolled past or changed zoom)
+        let cur_doc = active_doc_id.load(Ordering::Acquire);
+        let cur_gen = render_generation.load(Ordering::Acquire);
+        if doc_id != cur_doc || gen != cur_gen {
+            push_completed(&completed, &notify_hwnd, RenderedPage {
+                doc_id,
+                key,
+                bitmap: None,
+            });
+            continue;
+        }
+
+        let bitmap = if let Some((open_id, ref doc)) = current_doc {
+            if open_id == doc_id {
+                render_winrt_page_to_dib(doc, key)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        push_completed(
+            &completed,
+            &notify_hwnd,
+            RenderedPage {
+                doc_id,
+                key,
+                bitmap,
+            },
+        );
     }
 
+    drop(current_doc);
     unsafe {
         RoUninitialize();
+    }
+}
+
+fn handle_cmd(
+    cmd: WorkerCmd,
+    current_doc: &mut Option<(u64, WinPdfDocument)>,
+    pending: &mut VecDeque<(u64, u64, PageCacheKey)>,
+) -> bool {
+    match cmd {
+        WorkerCmd::Open {
+            doc_id,
+            path,
+            reply,
+        } => {
+            pending.clear();
+            *current_doc = None;
+            match open_winrt_pdf(&path) {
+                Ok((doc, sizes)) => {
+                    *current_doc = Some((doc_id, doc));
+                    let _ = reply.send(Ok(sizes));
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            }
+            true
+        }
+        WorkerCmd::Render {
+            doc_id,
+            generation,
+            key,
+            high_priority,
+        } => {
+            if high_priority {
+                pending.push_front((doc_id, generation, key));
+            } else {
+                pending.push_back((doc_id, generation, key));
+            }
+            // Keep queue bounded so rapid scrollbar scrubbing never piles up stale work.
+            while pending.len() > 16 {
+                pending.pop_back();
+            }
+            true
+        }
+        WorkerCmd::Close { doc_id } => {
+            if current_doc.as_ref().map(|(id, _)| *id) == Some(doc_id) {
+                *current_doc = None;
+                pending.retain(|(id, _, _)| *id != doc_id);
+            }
+            true
+        }
+        WorkerCmd::Shutdown => false,
+    }
+}
+
+fn push_completed(
+    completed: &Arc<Mutex<Vec<RenderedPage>>>,
+    notify_hwnd: &Arc<AtomicIsize>,
+    item: RenderedPage,
+) {
+    {
+        let mut guard = completed.lock().unwrap();
+        guard.push(item);
+    }
+    let raw = notify_hwnd.load(Ordering::Acquire);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(raw as *mut std::ffi::c_void),
+                WM_APP_PAGE_READY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
     }
 }
 
@@ -261,7 +374,9 @@ fn open_winrt_pdf(path: &Path) -> Result<(WinPdfDocument, Vec<(f32, f32)>), Stri
             }
         })?;
 
-    let count = doc.PageCount().map_err(|e| format!("Ошибка чтения страниц: {e}"))?;
+    let count = doc
+        .PageCount()
+        .map_err(|e| format!("Ошибка чтения страниц: {e}"))?;
     if count == 0 {
         return Err("В документе нет страниц.".to_string());
     }
@@ -283,47 +398,50 @@ fn open_winrt_pdf(path: &Path) -> Result<(WinPdfDocument, Vec<(f32, f32)>), Stri
     Ok((doc, page_sizes))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_winrt_page(
-    doc: &WinPdfDocument,
-    page_index: u32,
-    full_w: i32,
-    full_h: i32,
-    clip_x: i32,
-    clip_y: i32,
-    clip_w: i32,
-    clip_h: i32,
-    rotation: i32,
-    dst_bits: *mut u8,
-    dst_stride: i32,
-) -> bool {
-    let Ok(page) = doc.GetPage(page_index) else {
-        return false;
-    };
-    let Ok(page_sz) = page.Size() else {
-        let _ = page.Close();
-        return false;
+fn render_winrt_page_to_dib(doc: &WinPdfDocument, key: PageCacheKey) -> Option<DibBitmap> {
+    let dib = DibBitmap::new_bgr24(key.clip_w, key.clip_h)?;
+    let page = doc.GetPage(key.page as u32).ok()?;
+    let page_sz = match page.Size() {
+        Ok(sz) => sz,
+        Err(_) => {
+            let _ = page.Close();
+            return None;
+        }
     };
 
-    // Map rotated clip rectangle back to unrotated page DIP coordinates
-    let rot = rotation & 3;
+    let rot = key.rotation & 3;
     let (unrot_full_w, unrot_full_h) = if (rot & 1) == 1 {
-        (full_h, full_w)
+        (key.full_h, key.full_w)
     } else {
-        (full_w, full_h)
+        (key.full_w, key.full_h)
     };
 
     let (ux0, uy0, uw, uh) = match rot {
-        1 => (clip_y, full_w - clip_x - clip_w, clip_h, clip_w),
-        2 => (full_w - clip_x - clip_w, full_h - clip_y - clip_h, clip_w, clip_h),
-        3 => (full_h - clip_y - clip_h, clip_x, clip_h, clip_w),
-        _ => (clip_x, clip_y, clip_w, clip_h),
+        1 => (
+            key.clip_y,
+            key.full_w - key.clip_x - key.clip_w,
+            key.clip_h,
+            key.clip_w,
+        ),
+        2 => (
+            key.full_w - key.clip_x - key.clip_w,
+            key.full_h - key.clip_y - key.clip_h,
+            key.clip_w,
+            key.clip_h,
+        ),
+        3 => (
+            key.full_h - key.clip_y - key.clip_h,
+            key.clip_x,
+            key.clip_h,
+            key.clip_w,
+        ),
+        _ => (key.clip_x, key.clip_y, key.clip_w, key.clip_h),
     };
 
     let render_w = uw.max(1) as u32;
     let render_h = uh.max(1) as u32;
 
-    let res = (|| -> windows::core::Result<bool> {
+    let ok = (|| -> windows::core::Result<bool> {
         let opts = PdfPageRenderOptions::new()?;
         opts.SetBitmapEncoderId(BMP_ENCODER_ID)?;
         opts.SetBackgroundColor(Color {
@@ -336,7 +454,6 @@ fn render_winrt_page(
         opts.SetDestinationWidth(render_w)?;
         opts.SetDestinationHeight(render_h)?;
 
-        // If clipped (high zoom), set SourceRect in page DIP units
         if ux0 != 0 || uy0 != 0 || uw != unrot_full_w || uh != unrot_full_h {
             let sx = page_sz.Width / (unrot_full_w.max(1) as f32);
             let sy = page_sz.Height / (unrot_full_h.max(1) as f32);
@@ -368,12 +485,23 @@ fn render_winrt_page(
         let raw_ptr = unsafe { access.Buffer()? };
         let bmp_bytes = unsafe { std::slice::from_raw_parts(raw_ptr, total_size) };
 
-        let ok = decode_bmp_into_bgr24(bmp_bytes, clip_w, clip_h, rot, dst_bits, dst_stride);
-        Ok(ok)
-    })();
+        Ok(decode_bmp_into_bgr24(
+            bmp_bytes,
+            key.clip_w,
+            key.clip_h,
+            rot,
+            dib.bits,
+            dib.stride,
+        ))
+    })()
+    .unwrap_or(false);
 
     let _ = page.Close();
-    res.unwrap_or(false)
+    if ok {
+        Some(dib)
+    } else {
+        None
+    }
 }
 
 fn read_u16_le(b: &[u8], off: usize) -> u16 {
@@ -388,8 +516,6 @@ fn read_i32_le(b: &[u8], off: usize) -> i32 {
     i32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
-/// Decodes an uncompressed 24-bit or 32-bit BMP directly into a top-down 24-bit BGR DIBSection,
-/// applying 0°/90°/180°/270° clockwise rotation in a single pass.
 fn decode_bmp_into_bgr24(
     bmp: &[u8],
     dst_w: i32,
@@ -445,7 +571,6 @@ fn decode_bmp_into_bgr24(
         return true;
     }
 
-    // Rotated 90° / 180° / 270° clockwise
     for sy_logical in 0..src_h {
         let sy_buf = if top_down {
             sy_logical as usize
